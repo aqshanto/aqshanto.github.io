@@ -6,7 +6,7 @@ import sqlite3
 import calendar
 from datetime import datetime, timedelta, time as dtime
 import pytz
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, ForceReply
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler, ConversationHandler, MessageHandler, filters
 
 # Enable logging
@@ -123,10 +123,10 @@ async def check_class_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         msg = await context.bot.send_message(chat_id=cls['chat_id'], text=message, parse_mode="HTML")
         
-        # ক্লাস অ্যালার্ট মেসেজটি ১০০ মিনিট পর ডিলিট হয়ে যাবে (১০ মিনিট আগে অ্যালার্ট + ৯০ মিনিটের ক্লাস)
+        # ক্লাস অ্যালার্ট মেসেজটি ১০০ মিনিট পর ডিলিট হয়ে যাবে
         context.job_queue.run_once(
             delete_alert_message, 
-            when=100 * 60, # 100 minutes in seconds
+            when=100 * 60,
             data={'chat_id': cls['chat_id'], 'message_id': msg.message_id}
         )
 
@@ -178,11 +178,8 @@ async def send_morning_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
 # --- CALENDAR GENERATOR ---
 def create_calendar(year, month):
     keyboard = []
-    # Header: Month and Year
     keyboard.append([InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data="IGNORE")])
-    # Days of week
     keyboard.append([InlineKeyboardButton(day, callback_data="IGNORE") for day in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]])
-    # Calendar body
     month_cal = calendar.monthcalendar(year, month)
     for week in month_cal:
         row = []
@@ -192,7 +189,6 @@ def create_calendar(year, month):
             else:
                 row.append(InlineKeyboardButton(str(day), callback_data=f"CAL:{year}-{month:02d}-{day:02d}"))
         keyboard.append(row)
-    # Navigation
     prev_month = month - 1 if month > 1 else 12
     prev_year = year if month > 1 else year - 1
     next_month = month + 1 if month < 12 else 1
@@ -201,18 +197,28 @@ def create_calendar(year, month):
         InlineKeyboardButton("⏪ Prev", callback_data=f"NAV:{prev_year}:{prev_month}"),
         InlineKeyboardButton("Next ⏩", callback_data=f"NAV:{next_year}:{next_month}")
     ])
+    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_TASK")])
     return InlineKeyboardMarkup(keyboard)
 
 # --- CONVERSATIONAL HANDLERS FOR TASK ---
 async def schedule_start_conv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    msg = await context.bot.send_message(
-        chat_id=update.effective_chat.id,
-        text="📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
-             "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:\n"
-             "<i>(বাতিল করতে চাইলে /cancel লিখুন)</i>",
-        parse_mode="HTML",
-        reply_markup=ForceReply(selective=True)
-    )
+    cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_TASK")]])
+    
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.message.reply_text(
+            "📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
+            "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:",
+            parse_mode="HTML",
+            reply_markup=cancel_kb
+        )
+    else:
+        await update.message.reply_text(
+            "📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
+            "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:",
+            parse_mode="HTML",
+            reply_markup=cancel_kb
+        )
     return TASK_NAME
 
 async def schedule_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -244,12 +250,12 @@ async def schedule_date_picker(update: Update, context: ContextTypes.DEFAULT_TYP
         _, date_str = data.split(":")
         context.user_data['selected_date'] = date_str
         
-        # Time presets keyboard
         time_keyboard = [
             [InlineKeyboardButton("Morning (10:00 AM)", callback_data="TIME:10:00"),
              InlineKeyboardButton("Noon (12:00 PM)", callback_data="TIME:12:00")],
             [InlineKeyboardButton("Evening (06:00 PM)", callback_data="TIME:18:00"),
-             InlineKeyboardButton("Night (11:59 PM)", callback_data="TIME:23:59")]
+             InlineKeyboardButton("Night (11:59 PM)", callback_data="TIME:23:59")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_TASK")]
         ]
         
         await query.edit_message_text(
@@ -262,11 +268,11 @@ async def schedule_date_picker(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def schedule_time_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
-    time_str = ""
     
     if update.callback_query:
         await update.callback_query.answer()
-        time_str = update.callback_query.data.split(":")[1]
+        # এখানে বাগ ফিক্স করা হয়েছে (":" এর বদলে রিপ্লেস ব্যবহার করা হয়েছে)
+        time_str = update.callback_query.data.replace("TIME:", "")
         msg = update.callback_query.message
     else:
         time_str = update.message.text.strip()
@@ -286,7 +292,11 @@ async def schedule_time_input(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         context.user_data['target_time'] = target_time
         
-        skip_kb = [[InlineKeyboardButton("⏭️ স্কিপ করুন (Skip)", callback_data="SKIP_DESC")]]
+        skip_kb = [
+            [InlineKeyboardButton("⏭️ স্কিপ করুন (Skip)", callback_data="SKIP_DESC")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_TASK")]
+        ]
+        
         success_text = (
             f"⏰ সময় সেট হয়েছে: <b>{time_str}</b>\n\n"
             "এবার এই টাস্কের কোনো <b>বিস্তারিত (Description/Notes)</b> যোগ করতে চাইলে লিখে পাঠান।\n"
@@ -301,7 +311,11 @@ async def schedule_time_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         return TASK_DESC
         
     except ValueError:
-        await context.bot.send_message(chat_id=chat_id, text="❌ ফরম্যাট ভুল! সঠিক সময় দিন (যেমন: 14:30)")
+        error_msg = "❌ ফরম্যাট ভুল! সঠিক সময় দিন (যেমন: 14:30)"
+        if update.callback_query:
+            await msg.edit_text(error_msg)
+        else:
+            await msg.reply_text(error_msg)
         return TASK_TIME
 
 async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -343,7 +357,16 @@ async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.user_data.clear()
     return ConversationHandler.END
 
+async def schedule_cancel_btn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handles the inline Cancel button at any step."""
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("❌ টাস্ক যোগ করা বাতিল করা হয়েছে।")
+    context.user_data.clear()
+    return ConversationHandler.END
+
 async def schedule_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handles the /cancel text command."""
     await update.message.reply_text("❌ টাস্ক যোগ করা বাতিল করা হয়েছে।")
     context.user_data.clear()
     return ConversationHandler.END
@@ -453,7 +476,7 @@ async def load_fixed_routine(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     
-    if query.data in ['IGNORE', 'SKIP_DESC'] or query.data.startswith('CAL:') or query.data.startswith('NAV:') or query.data.startswith('TIME:'):
+    if query.data in ['IGNORE', 'SKIP_DESC', 'CANCEL_TASK'] or query.data.startswith('CAL:') or query.data.startswith('NAV:') or query.data.startswith('TIME:'):
         return # Handled by conversation handler
 
     await query.answer()
@@ -462,8 +485,6 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await list_tasks(update, context)
     elif query.data == 'list_routine':
         await list_routine(update, context)
-    elif query.data == 'add_task_btn':
-        await schedule_start_conv(update, context)
     elif query.data == 'help_schedule':
         await query.edit_message_text(
             text="📝 <b>Bot Help Menu</b>\n"
@@ -525,11 +546,13 @@ def main() -> None:
             ],
             TASK_DESC: [
                 CallbackQueryHandler(schedule_desc_input, pattern='^SKIP_DESC$'),
-                CommandHandler('skip', schedule_desc_input),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_desc_input)
             ]
         },
-        fallbacks=[CommandHandler('cancel', schedule_cancel)],
+        fallbacks=[
+            CommandHandler('cancel', schedule_cancel),
+            CallbackQueryHandler(schedule_cancel_btn, pattern='^CANCEL_TASK$')
+        ],
         per_message=False,
     )
 
