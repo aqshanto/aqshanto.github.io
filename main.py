@@ -89,8 +89,8 @@ def schedule_reminder_jobs(job_queue, chat_id, task_id, task_name, target_time, 
                            data={'message': f"🚨 <b>Time is up!</b> The deadline for '{task_name}' has been reached.{desc_text}"})
 
 # --- AUTO DELETE HELPER ---
-async def delete_alert_message(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Deletes the class alert message after class is over (100 mins total)."""
+async def auto_delete_message(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deletes any temporary message."""
     try:
         await context.bot.delete_message(chat_id=context.job.data['chat_id'], message_id=context.job.data['message_id'])
     except Exception as e:
@@ -122,9 +122,9 @@ async def check_class_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         msg = await context.bot.send_message(chat_id=cls['chat_id'], text=message, parse_mode="HTML")
         
-        # মেসেজটি ১০০ মিনিট পর ডিলিট হয়ে যাবে (১০ মিনিট আগে অ্যালার্ট + ৯০ মিনিটের ক্লাস)
+        # ক্লাস অ্যালার্ট মেসেজটি ১০০ মিনিট পর ডিলিট হয়ে যাবে (১০ মিনিট আগে অ্যালার্ট + ৯০ মিনিটের ক্লাস)
         context.job_queue.run_once(
-            delete_alert_message, 
+            auto_delete_message, 
             when=100 * 60,
             data={'chat_id': cls['chat_id'], 'message_id': msg.message_id}
         )
@@ -202,7 +202,7 @@ def create_calendar(year, month):
 # --- CONVERSATIONAL HANDLERS FOR TASK ---
 async def schedule_start_conv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_TASK")]])
-    context.user_data['conv_msgs'] = [] # স্টার্ট করার সময় মেসেজ ট্র্যাকিং লিস্ট তৈরি
+    context.user_data['conv_msgs'] = [] 
     
     if update.callback_query:
         await update.callback_query.answer()
@@ -213,18 +213,18 @@ async def schedule_start_conv(update: Update, context: ContextTypes.DEFAULT_TYPE
             reply_markup=cancel_kb
         )
     else:
-        context.user_data['conv_msgs'].append(update.message.message_id) # ইউজারের কমান্ড সেভ
+        context.user_data['conv_msgs'].append(update.message.message_id) 
         msg = await update.message.reply_text(
             "📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
             "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:",
             parse_mode="HTML",
             reply_markup=cancel_kb
         )
-    context.user_data['conv_msgs'].append(msg.message_id) # বটের রিপ্লাই সেভ
+    context.user_data['conv_msgs'].append(msg.message_id) 
     return TASK_NAME
 
 async def schedule_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data['conv_msgs'].append(update.message.message_id) # ইউজারের নামের মেসেজ সেভ
+    context.user_data['conv_msgs'].append(update.message.message_id) 
     context.user_data['task_name'] = update.message.text
     now = datetime.now(LOCAL_TZ)
     
@@ -254,7 +254,6 @@ async def schedule_date_picker(update: Update, context: ContextTypes.DEFAULT_TYP
         _, date_str = data.split(":")
         context.user_data['selected_date'] = date_str
         
-        # আপনার দেওয়া সুন্দর টাইম লেআউট (৩ কলামে)
         time_keyboard = [
             [InlineKeyboardButton("08:30 AM", callback_data="TIME:08:30"),
              InlineKeyboardButton("10:00 AM", callback_data="TIME:10:00"),
@@ -362,27 +361,34 @@ async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📓 <b>বিস্তারিত:</b>\n<i>{description if description else 'দেওয়া হয়নি'}</i>"
     )
     
-    # ব্যাকগ্রাউন্ডের সব কনভার্সেশন মেসেজ ম্যাজিকের মতো ডিলিট করা
     for m_id in context.user_data.get('conv_msgs', []):
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=m_id)
         except Exception:
             pass
 
-    # একদম ফ্রেশ করে শুধু ফাইনাল মেসেজটি পাঠানো
     await context.bot.send_message(chat_id=chat_id, text=final_text, parse_mode="HTML")
     context.user_data.clear()
     return ConversationHandler.END
 
 async def cleanup_and_cancel(update, context, chat_id):
-    """ক্যান্সেল করলে সব কনভার্সেশন মেসেজ মুছে ফেলবে"""
+    """ক্যান্সেল করলে সব কনভার্সেশন মেসেজ মুছে ফেলবে এবং ক্যান্সেল মেসেজটি ১ মিনিট পর ডিলিট করবে"""
     for m_id in context.user_data.get('conv_msgs', []):
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=m_id)
         except Exception:
             pass
-    # একটি মেসেজ পাঠাবে যা ৫ সেকেন্ড পর ডিলিট হয়ে যাবে
+            
     msg = await context.bot.send_message(chat_id=chat_id, text="❌ টাস্ক যোগ করা বাতিল করা হয়েছে।")
+    
+    # ক্যান্সেল মেসেজটি ৬০ সেকেন্ড পর অটো-ডিলিট হয়ে যাবে
+    if context.job_queue:
+        context.job_queue.run_once(
+            auto_delete_message, 
+            when=60,
+            data={'chat_id': chat_id, 'message_id': msg.message_id}
+        )
+        
     context.user_data.clear()
 
 async def schedule_cancel_btn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -479,7 +485,6 @@ async def list_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await context.bot.send_message(chat_id=chat_id, text="📭 <i>আপনার রুটিনে কোনো ক্লাস নেই। /load_routine কমান্ড দিন।</i>", parse_mode="HTML")
         return
 
-    # বারের নাম অনুযায়ী সর্ট করা
     day_order = {"Saturday": 1, "Sunday": 2, "Monday": 3, "Tuesday": 4, "Wednesday": 5, "Thursday": 6, "Friday": 7}
     routines_list = [dict(r) for r in routines]
     routines_list.sort(key=lambda x: (day_order.get(x['day_of_week'], 8), x['start_time']))
@@ -520,11 +525,13 @@ async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await list_tasks(update, context)
     elif query.data == 'list_routine':
         await list_routine(update, context)
+    elif query.data == 'add_task_btn':
+        await schedule_start_conv(update, context)
     elif query.data == 'help_schedule':
         await query.edit_message_text(
             text="📝 <b>Bot Help Menu</b>\n"
                  "━━━━━━━━━━━━━━━━━━\n\n"
-                 "🔸 <b>নতুন টাস্ক অ্যাড:</b> /start দিয়ে 'Add New Task' বাটনে ক্লিক করুন।\n"
+                 "🔸 <b>নতুন টাস্ক অ্যাড:</b> /start দিয়ে 'Add New Task' বাটনে ক্লিক করুন।\n"
                  "🔸 <b>টাস্ক ডিলিট:</b> <code>/delete [ID]</code>\n"
                  "🔸 <b>রুটিন লোড:</b> <code>/load_routine</code>\n"
                  "🔸 <b>রুটিন থেকে ক্লাস ডিলিট:</b> <code>/delete_routine [ID]</code>",
