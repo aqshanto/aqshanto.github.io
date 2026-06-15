@@ -361,6 +361,7 @@ async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📓 <b>বিস্তারিত:</b>\n<i>{description if description else 'দেওয়া হয়নি'}</i>"
     )
     
+    # ব্যাকগ্রাউন্ডের সব কনভার্সেশন মেসেজ ম্যাজিকের মতো ডিলিট করা
     for m_id in context.user_data.get('conv_msgs', []):
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=m_id)
@@ -413,13 +414,28 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             InlineKeyboardButton("⚙️ Help & Settings", callback_data='help_schedule'),
         ],
     ]
-    await update.message.reply_text(
+    msg = await update.message.reply_text(
         "👋 <b>Welcome to the University Assistant Bot!</b>\n\n"
         "আমি আপনার ক্লাস রুটিন এবং অ্যাসাইনমেন্ট ডেডলাইন ট্র্যাক করতে সাহায্য করব। "
         "নিচের বাটনগুলো ব্যবহার করে কাজ শুরু করুন:",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML"
     )
+    
+    # বটের ওয়েলকাম মেসেজটি ৬০ সেকেন্ড পর ডিলিট হয়ে যাবে
+    if context.job_queue:
+        context.job_queue.run_once(
+            auto_delete_message,
+            when=60,
+            data={'chat_id': update.effective_chat.id, 'message_id': msg.message_id}
+        )
+        # ইউজারের "/start" কমান্ডটিও ৬০ সেকেন্ড পর ডিলিট হয়ে যাবে
+        if update.message:
+            context.job_queue.run_once(
+                auto_delete_message,
+                when=60,
+                data={'chat_id': update.effective_chat.id, 'message_id': update.message.message_id}
+            )
 
 async def list_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
