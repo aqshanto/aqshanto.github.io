@@ -361,7 +361,6 @@ async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📓 <b>বিস্তারিত:</b>\n<i>{description if description else 'দেওয়া হয়নি'}</i>"
     )
     
-    # ব্যাকগ্রাউন্ডের সব কনভার্সেশন মেসেজ ম্যাজিকের মতো ডিলিট করা
     for m_id in context.user_data.get('conv_msgs', []):
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=m_id)
@@ -382,7 +381,6 @@ async def cleanup_and_cancel(update, context, chat_id):
             
     msg = await context.bot.send_message(chat_id=chat_id, text="❌ টাস্ক যোগ করা বাতিল করা হয়েছে।")
     
-    # ক্যান্সেল মেসেজটি ৬০ সেকেন্ড পর অটো-ডিলিট হয়ে যাবে
     if context.job_queue:
         context.job_queue.run_once(
             auto_delete_message, 
@@ -527,7 +525,13 @@ async def load_fixed_routine(update: Update, context: ContextTypes.DEFAULT_TYPE)
     db.commit()
     cursor.close()
     db.close()
-    await update.message.reply_text("✅ আপনার ফিক্সড রুটিন সফলভাবে ডাটাবেসে সেভ হয়েছে! চেক করতে /list_routine দিন।")
+    msg = await update.message.reply_text("✅ আপনার ফিক্সড রুটিন সফলভাবে ডাটাবেসে সেভ হয়েছে! চেক করতে /list_routine দিন।")
+    
+    # কমান্ড এবং রিপ্লাই দুটোই ১ মিনিট পর ডিলিট হয়ে যাবে
+    if context.job_queue:
+        context.job_queue.run_once(auto_delete_message, when=60, data={'chat_id': chat_id, 'message_id': msg.message_id})
+        if update.message:
+            context.job_queue.run_once(auto_delete_message, when=60, data={'chat_id': chat_id, 'message_id': update.message.message_id})
 
 async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
