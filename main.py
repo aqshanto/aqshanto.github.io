@@ -3,6 +3,7 @@ from threading import Thread
 from http.server import SimpleHTTPRequestHandler, HTTPServer
 import logging
 import sqlite3
+import calendar
 from datetime import datetime, timedelta, time as dtime
 import pytz
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, ForceReply
@@ -16,21 +17,16 @@ logging.basicConfig(
 LOCAL_TZ = pytz.timezone('Asia/Dhaka')
 
 # Conversation States
-TASK_NAME, TASK_DATETIME, TASK_DESC = range(3)
+TASK_NAME, TASK_DATE, TASK_TIME, TASK_DESC = range(4)
 
 # --- 🎯 আপনার ফিক্সড ক্লাস রুটিন (66_O) ---
 FIXED_ROUTINE = [
-    # Saturday
     ("Saturday", "10:00", "KT-306", "Software Engineering"),
     ("Saturday", "11:30", "KT-318(A)", "Microprocessor and Microcontrollers"),
     ("Saturday", "14:30", "KT-221", "Financial and Managerial Accounting"),
-    
-    # Wednesday
     ("Wednesday", "11:30", "G1-022", "Computer Networks Lab (O2)"),
     ("Wednesday", "14:30", "KT-304", "Computer Networks"),
     ("Wednesday", "16:00", "KT-304", "Software Engineering"),
-    
-    # Thursday
     ("Thursday", "08:30", "G1-013", "Computer Networks Lab (O1)"),
     ("Thursday", "11:30", "KT-516", "Microprocessor and Microcontrollers"),
     ("Thursday", "14:30", "KT-518", "Computer Networks"),
@@ -46,8 +42,6 @@ def get_db():
 def init_db():
     db = get_db()
     cursor = db.cursor()
-    
-    # Tasks Table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,8 +51,6 @@ def init_db():
             description TEXT DEFAULT NULL
         )
     ''')
-    
-    # Routines Table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS routines (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,7 +61,6 @@ def init_db():
             room_no TEXT NOT NULL
         )
     ''')
-    
     db.commit()
     cursor.close()
     db.close()
@@ -82,25 +73,29 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
 def schedule_reminder_jobs(job_queue, chat_id, task_id, task_name, target_time, description=None):
     now = datetime.now(LOCAL_TZ)
     job_name = f"{chat_id}_{task_id}"
-
     desc_text = f"\n\n📝 <b>Notes:</b>\n<i>{description}</i>" if description else ""
 
-    # ১ দিন আগের অ্যালার্ট
     time_1_day_before = target_time - timedelta(days=1)
     if time_1_day_before > now:
         job_queue.run_once(send_reminder, when=time_1_day_before, chat_id=chat_id, name=job_name,
                            data={'message': f"🔔 <b>Reminder:</b> 1 day left to complete '{task_name}'!{desc_text}"})
 
-    # ১ ঘণ্টা আগের অ্যালার্ট
     time_1_hour_before = target_time - timedelta(hours=1)
     if time_1_hour_before > now:
         job_queue.run_once(send_reminder, when=time_1_hour_before, chat_id=chat_id, name=job_name,
                            data={'message': f"⏳ <b>Urgent:</b> Only 1 hour left for '{task_name}'!{desc_text}"})
 
-    # ঠিক ডেডলাইনের সময় অ্যালার্ট
     if target_time > now:
         job_queue.run_once(send_reminder, when=target_time, chat_id=chat_id, name=job_name,
                            data={'message': f"🚨 <b>Time is up!</b> The deadline for '{task_name}' has been reached.{desc_text}"})
+
+# --- AUTO DELETE HELPER ---
+async def delete_alert_message(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Deletes the class alert message after class is over."""
+    try:
+        await context.bot.delete_message(chat_id=context.job.data['chat_id'], message_id=context.job.data['message_id'])
+    except Exception as e:
+        logging.error(f"Failed to delete message: {e}")
 
 # --- JOB LOGIC (ROUTINES & MORNING SUMMARY) ---
 async def check_class_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -126,7 +121,14 @@ async def check_class_alerts(context: ContextTypes.DEFAULT_TYPE) -> None:
             f"🚪 রুম নম্বর: <code>{cls['room_no']}</code>\n"
             f"⏳ ঠিক ১০ মিনিট পর আপনার ক্লাস শুরু হতে যাচ্ছে! জলদি রেডি হয়ে নিন।"
         )
-        await context.bot.send_message(chat_id=cls['chat_id'], text=message, parse_mode="HTML")
+        msg = await context.bot.send_message(chat_id=cls['chat_id'], text=message, parse_mode="HTML")
+        
+        # ক্লাস অ্যালার্ট মেসেজটি ১০০ মিনিট পর ডিলিট হয়ে যাবে (১০ মিনিট আগে অ্যালার্ট + ৯০ মিনিটের ক্লাস)
+        context.job_queue.run_once(
+            delete_alert_message, 
+            when=100 * 60, # 100 minutes in seconds
+            data={'chat_id': cls['chat_id'], 'message_id': msg.message_id}
+        )
 
 async def send_morning_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = datetime.now(LOCAL_TZ)
@@ -137,33 +139,24 @@ async def send_morning_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     db = get_db()
     cursor = db.cursor()
-    
     cursor.execute("SELECT chat_id FROM routines UNION SELECT chat_id FROM tasks")
     chats = [row['chat_id'] for row in cursor.fetchall()]
 
     for chat_id in chats:
-        cursor.execute(
-            "SELECT class_name, start_time, room_no FROM routines WHERE chat_id = ? AND day_of_week = ? ORDER BY start_time ASC",
-            (chat_id, current_day)
-        )
+        cursor.execute("SELECT class_name, start_time, room_no FROM routines WHERE chat_id = ? AND day_of_week = ? ORDER BY start_time ASC", (chat_id, current_day))
         todays_classes = cursor.fetchall()
         
-        cursor.execute(
-            "SELECT id, task_name, deadline FROM tasks WHERE chat_id = ? AND deadline >= ? AND deadline <= ? ORDER BY deadline ASC",
-            (chat_id, start_of_day, end_of_day)
-        )
+        cursor.execute("SELECT id, task_name, deadline FROM tasks WHERE chat_id = ? AND deadline >= ? AND deadline <= ? ORDER BY deadline ASC", (chat_id, start_of_day, end_of_day))
         todays_tasks = cursor.fetchall()
 
         if not todays_classes and not todays_tasks:
             continue
 
         response = f"☀️ <b>শুভ সকাল! আজ {current_day} এর আপডেট:</b>\n\n"
-        
         if todays_classes:
             response += "🎓 <b>আজকের ক্লাস রুটিন:</b>\n"
             for index, cls in enumerate(todays_classes, start=1):
-                time_obj = datetime.strptime(cls['start_time'], "%H:%M")
-                time_12h = time_obj.strftime("%I:%M %p")
+                time_12h = datetime.strptime(cls['start_time'], "%H:%M").strftime("%I:%M %p")
                 response += f"  {index}. 📘 <b>{cls['class_name']}</b>\n     ⏳ সময়: {time_12h} | 🚪 রুম: {cls['room_no']}\n"
             response += "\n"
         else:
@@ -172,8 +165,7 @@ async def send_morning_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
         if todays_tasks:
             response += "📋 <b>আজকের অ্যাসাইনমেন্ট/টাস্ক:</b>\n"
             for index, task in enumerate(todays_tasks, start=1):
-                deadline = task['deadline']
-                time_f = deadline.strftime("%I:%M %p")
+                time_f = task['deadline'].strftime("%I:%M %p")
                 response += f"  {index}. 📌 <b>{task['task_name']}</b> (ID: {task['id']})\n     ⏳ ডেডলাইন: {time_f}\n"
         else:
             response += "📋 <b>আজকের অ্যাসাইনমেন্ট/টাস্ক:</b>\n  আজ কোনো টাস্কের ডেডলাইন নেই! 🥳\n"
@@ -183,53 +175,41 @@ async def send_morning_summary(context: ContextTypes.DEFAULT_TYPE) -> None:
     cursor.close()
     db.close()
 
-# --- STARTUP ROUTINE ---
-async def post_init(application: Application) -> None:
-    init_db() 
-
-    db = get_db()
-    cursor = db.cursor()
-    now_naive = datetime.now(LOCAL_TZ).replace(tzinfo=None)
-    cursor.execute("SELECT id, chat_id, task_name, deadline, description FROM tasks WHERE deadline > ?", (now_naive,))
-    pending_tasks = cursor.fetchall()
-
-    for task in pending_tasks:
-        target_time = LOCAL_TZ.localize(task['deadline'])
-        schedule_reminder_jobs(
-            application.job_queue,
-            task['chat_id'],
-            task['id'],
-            task['task_name'],
-            target_time,
-            task['description']
-        )
-    print(f"Restored {len(pending_tasks)} upcoming reminders from the database.")
-    cursor.close()
-    db.close()
-
-    application.job_queue.run_repeating(check_class_alerts, interval=60, first=10)
-    morning_time = dtime(hour=8, minute=0, tzinfo=LOCAL_TZ)
-    application.job_queue.run_daily(send_morning_summary, time=morning_time)
-    
-    await application.bot.set_my_commands([
-        BotCommand("start", "বটের মেইন মেনু ওপেন করুন"),
-        BotCommand("schedule", "নতুন টাস্ক/অ্যাসাইনমেন্ট সেট করুন"),
-        BotCommand("list", "পেন্ডিং টাস্কগুলো দেখুন"),
-        BotCommand("list_routine", "পুরো সপ্তাহের ক্লাস রুটিন দেখুন"),
-        BotCommand("load_routine", "ফিক্সড রুটিন ডেটাবেসে লোড করুন"),
-        BotCommand("modify", "টাস্ক এডিট করুন"),
-        BotCommand("delete", "টাস্ক ডিলিট করুন"),
-        BotCommand("add_routine", "রুটিনে এক্সট্রা ক্লাস যোগ করুন"),
-        BotCommand("delete_routine", "রুটিন থেকে ক্লাস ডিলিট করুন")
+# --- CALENDAR GENERATOR ---
+def create_calendar(year, month):
+    keyboard = []
+    # Header: Month and Year
+    keyboard.append([InlineKeyboardButton(f"{calendar.month_name[month]} {year}", callback_data="IGNORE")])
+    # Days of week
+    keyboard.append([InlineKeyboardButton(day, callback_data="IGNORE") for day in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]])
+    # Calendar body
+    month_cal = calendar.monthcalendar(year, month)
+    for week in month_cal:
+        row = []
+        for day in week:
+            if day == 0:
+                row.append(InlineKeyboardButton(" ", callback_data="IGNORE"))
+            else:
+                row.append(InlineKeyboardButton(str(day), callback_data=f"CAL:{year}-{month:02d}-{day:02d}"))
+        keyboard.append(row)
+    # Navigation
+    prev_month = month - 1 if month > 1 else 12
+    prev_year = year if month > 1 else year - 1
+    next_month = month + 1 if month < 12 else 1
+    next_year = year if month < 12 else year + 1
+    keyboard.append([
+        InlineKeyboardButton("⏪ Prev", callback_data=f"NAV:{prev_year}:{prev_month}"),
+        InlineKeyboardButton("Next ⏩", callback_data=f"NAV:{next_year}:{next_month}")
     ])
-    print("Routine alerts, morning jobs, and bot menu scheduled successfully.")
+    return InlineKeyboardMarkup(keyboard)
 
-# --- CONVERSATIONAL HANDLERS FOR /schedule ---
-async def schedule_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await update.message.reply_text(
-        "📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
-        "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:\n"
-        "<i>(বাতিল করতে চাইলে /cancel লিখুন)</i>",
+# --- CONVERSATIONAL HANDLERS FOR TASK ---
+async def schedule_start_conv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    msg = await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text="📝 <b>নতুন টাস্ক যুক্ত করা হচ্ছে...</b>\n\n"
+             "প্রথমে, টাস্ক বা অ্যাসাইনমেন্টের <b>নাম</b> লিখে সেন্ড করুন:\n"
+             "<i>(বাতিল করতে চাইলে /cancel লিখুন)</i>",
         parse_mode="HTML",
         reply_markup=ForceReply(selective=True)
     )
@@ -237,52 +217,97 @@ async def schedule_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def schedule_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data['task_name'] = update.message.text
+    now = datetime.now(LOCAL_TZ)
+    
     await update.message.reply_text(
         f"✅ নাম সেভ হয়েছে: <b>{context.user_data['task_name']}</b>\n\n"
-        "এবার <b>ডেডলাইন</b> দিন (YYYY-MM-DD HH:MM ফরম্যাটে)।\n"
-        "যেমন: <code>2026-06-15 23:59</code>\n\n"
-        "💡 <i>(শুধু তারিখ যেমন '2026-06-15' দিলে ডিফল্ট রাত ১১:৫৯ সেভ হবে)</i>",
+        "এবার নিচের ক্যালেন্ডার থেকে <b>ডেডলাইনের তারিখ</b> সিলেক্ট করুন:",
         parse_mode="HTML",
-        reply_markup=ForceReply(selective=True)
+        reply_markup=create_calendar(now.year, now.month)
     )
-    return TASK_DATETIME
+    return TASK_DATE
 
-async def schedule_datetime(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    datetime_str = update.message.text.strip()
+async def schedule_date_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    
+    data = query.data
+    if data == "IGNORE":
+        return TASK_DATE
+        
+    if data.startswith("NAV:"):
+        _, year, month = data.split(":")
+        await query.edit_message_reply_markup(reply_markup=create_calendar(int(year), int(month)))
+        return TASK_DATE
+        
+    if data.startswith("CAL:"):
+        _, date_str = data.split(":")
+        context.user_data['selected_date'] = date_str
+        
+        # Time presets keyboard
+        time_keyboard = [
+            [InlineKeyboardButton("Morning (10:00 AM)", callback_data="TIME:10:00"),
+             InlineKeyboardButton("Noon (12:00 PM)", callback_data="TIME:12:00")],
+            [InlineKeyboardButton("Evening (06:00 PM)", callback_data="TIME:18:00"),
+             InlineKeyboardButton("Night (11:59 PM)", callback_data="TIME:23:59")]
+        ]
+        
+        await query.edit_message_text(
+            f"📅 তারিখ সেভ হয়েছে: <b>{date_str}</b>\n\n"
+            "এবার <b>সময়</b> সিলেক্ট করুন বা ২৪-ঘণ্টার ফরম্যাটে টাইপ করুন (যেমন: 14:30):",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(time_keyboard)
+        )
+        return TASK_TIME
+
+async def schedule_time_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    chat_id = update.effective_chat.id
+    time_str = ""
+    
+    if update.callback_query:
+        await update.callback_query.answer()
+        time_str = update.callback_query.data.split(":")[1]
+        msg = update.callback_query.message
+    else:
+        time_str = update.message.text.strip()
+        msg = update.message
+
     try:
-        # Check if only date is provided
-        if len(datetime_str) == 10:
-            target_time = LOCAL_TZ.localize(datetime.strptime(f"{datetime_str} 23:59", "%Y-%m-%d %H:%M"))
-        else:
-            target_time = LOCAL_TZ.localize(datetime.strptime(datetime_str, "%Y-%m-%d %H:%M"))
+        date_str = context.user_data['selected_date']
+        target_time = LOCAL_TZ.localize(datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M"))
         
         if target_time < datetime.now(LOCAL_TZ):
-            await update.message.reply_text(
-                "❌ আপনি অতীতের সময় দিয়েছেন! সঠিক ভবিষ্যৎ ডেডলাইন দিন:",
-                reply_markup=ForceReply(selective=True)
-            )
-            return TASK_DATETIME
+            error_text = "❌ আপনি অতীতের সময় দিয়েছেন! সঠিক সময় দিন:"
+            if update.callback_query:
+                await msg.edit_text(error_text)
+            else:
+                await msg.reply_text(error_text)
+            return TASK_TIME
 
         context.user_data['target_time'] = target_time
-        await update.message.reply_text(
-            "✅ ডেডলাইন সেট হয়েছে!\n\n"
+        
+        skip_kb = [[InlineKeyboardButton("⏭️ স্কিপ করুন (Skip)", callback_data="SKIP_DESC")]]
+        success_text = (
+            f"⏰ সময় সেট হয়েছে: <b>{time_str}</b>\n\n"
             "এবার এই টাস্কের কোনো <b>বিস্তারিত (Description/Notes)</b> যোগ করতে চাইলে লিখে পাঠান।\n"
-            "না দিতে চাইলে /skip কমান্ড দিন।",
-            parse_mode="HTML",
-            reply_markup=ForceReply(selective=True)
+            "না দিতে চাইলে স্কিপ বাটনে ক্লিক করুন।"
         )
+        
+        if update.callback_query:
+            await msg.edit_text(text=success_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(skip_kb))
+        else:
+            await msg.reply_text(text=success_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(skip_kb))
+            
         return TASK_DESC
+        
     except ValueError:
-        await update.message.reply_text(
-            "❌ ফরম্যাট ভুল হয়েছে! দয়া করে এভাবে দিন: <code>2026-06-15 23:59</code>\nঅথবা শুধু <code>2026-06-15</code>", 
-            parse_mode="HTML",
-            reply_markup=ForceReply(selective=True)
-        )
-        return TASK_DATETIME
+        await context.bot.send_message(chat_id=chat_id, text="❌ ফরম্যাট ভুল! সঠিক সময় দিন (যেমন: 14:30)")
+        return TASK_TIME
 
-async def schedule_desc_or_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if update.message.text == '/skip':
-        description = None
+async def schedule_desc_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    description = None
+    if update.callback_query and update.callback_query.data == "SKIP_DESC":
+        await update.callback_query.answer()
     else:
         description = update.message.text
 
@@ -301,14 +326,20 @@ async def schedule_desc_or_skip(update: Update, context: ContextTypes.DEFAULT_TY
     db.close()
 
     schedule_reminder_jobs(context.job_queue, chat_id, task_id, task_name, target_time, description)
-    await update.message.reply_text(
+    
+    final_text = (
         f"🎉 <b>টাস্ক সফলভাবে শিডিউল হয়েছে!</b>\n\n"
         f"📌 <b>ID:</b> {task_id}\n"
         f"📝 <b>নাম:</b> {task_name}\n"
         f"⏳ <b>ডেডলাইন:</b> {target_time.strftime('%I:%M %p, %b %d, %Y')}\n"
-        f"📓 <b>বিস্তারিত:</b>\n<i>{description if description else 'দেওয়া হয়নি'}</i>",
-        parse_mode="HTML"
+        f"📓 <b>বিস্তারিত:</b>\n<i>{description if description else 'দেওয়া হয়নি'}</i>"
     )
+    
+    if update.callback_query:
+        await update.callback_query.message.edit_text(final_text, parse_mode="HTML")
+    else:
+        await update.message.reply_text(final_text, parse_mode="HTML")
+        
     context.user_data.clear()
     return ConversationHandler.END
 
@@ -321,21 +352,19 @@ async def schedule_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboard = [
         [
-            InlineKeyboardButton("📅 List All Tasks", callback_data='list_tasks'),
-            InlineKeyboardButton("📚 List Class Routine", callback_data='list_routine'),
+            InlineKeyboardButton("➕ Add New Task", callback_data='add_task_btn'),
+            InlineKeyboardButton("📅 My Tasks", callback_data='list_tasks'),
         ],
         [
-            InlineKeyboardButton("➕ Help & Commands", callback_data='help_schedule'),
-            InlineKeyboardButton("🌐 Varsity Class Routine", url="https://routine.zohirrayhan.me/"),
+            InlineKeyboardButton("📚 Class Routine", callback_data='list_routine'),
+            InlineKeyboardButton("⚙️ Help & Settings", callback_data='help_schedule'),
         ],
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
     await update.message.reply_text(
         "👋 <b>Welcome to the University Assistant Bot!</b>\n\n"
-        "I help track research deadlines and assignment routines. "
-        "Use the buttons below to interact with me:",
-        reply_markup=reply_markup,
+        "আমি আপনার ক্লাস রুটিন এবং অ্যাসাইনমেন্ট ডেডলাইন ট্র্যাক করতে সাহায্য করব। "
+        "নিচের বাটনগুলো ব্যবহার করে কাজ শুরু করুন:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="HTML"
     )
 
@@ -355,9 +384,8 @@ async def list_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     response = "📋 <b>Active Deadlines</b>\n\n"
     for index, task in enumerate(active_tasks, start=1):
-        deadline = task['deadline']
-        date_f = deadline.strftime("%b %d, %Y")
-        time_f = deadline.strftime("%I:%M %p")
+        time_f = task['deadline'].strftime("%I:%M %p")
+        date_f = task['deadline'].strftime("%b %d, %Y")
         response += f"📌 <b>ID: {task['id']} | {task['task_name']}</b>\n     ↳ ⏳ <i>{date_f} at {time_f}</i>\n"
         if task['description']:
             response += f"     ↳ 📓 <i>{task['description'].replace(chr(10), ' | ')}</i>\n"
@@ -373,136 +401,28 @@ async def delete_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     try:
         task_id = int(parts[1])
-    except ValueError:
-        await update.message.reply_text("❌ Task ID must be a number.")
-        return
-
-    db = get_db()
-    cursor = db.cursor()
-    cursor.execute("DELETE FROM tasks WHERE id = ? AND chat_id = ?", (task_id, chat_id))
-    deleted_count = cursor.rowcount
-    db.commit()
-    cursor.close()
-    db.close()
-
-    if deleted_count == 0:
-        await update.message.reply_text("❌ Task not found or already deleted.")
-        return
-
-    current_jobs = context.job_queue.get_jobs_by_name(f"{chat_id}_{task_id}")
-    for job in current_jobs:
-        job.schedule_removal()
-    await update.message.reply_text(f"🗑️ Task <b>ID: {task_id}</b> has been deleted successfully.", parse_mode="HTML")
-
-async def modify_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    raw_text = update.message.text
-    lines = raw_text.split('\n', 1)
-    command_line = lines[0]
-    description = lines[1].strip() if len(lines) > 1 and lines[1].strip() else None
-    parts = command_line.split()
-
-    if len(parts) < 5:
-        await update.message.reply_text("⚠️ <b>Usage:</b> <code>/modify [Task_ID] [New Name] YYYY-MM-DD HH:MM</code>", parse_mode="HTML")
-        return
-
-    try:
-        task_id = int(parts[1])
-    except ValueError:
-        await update.message.reply_text("❌ Task ID must be a number.")
-        return
-
-    time_str, date_str = parts[-1], parts[-2]
-    task_name = " ".join(parts[2:-2])
-
-    try:
-        target_time = LOCAL_TZ.localize(datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M"))
-        if target_time < datetime.now(LOCAL_TZ):
-            await update.message.reply_text("❌ You cannot schedule a task in the past!")
-            return
-
         db = get_db()
         cursor = db.cursor()
-        cursor.execute("SELECT id FROM tasks WHERE id = ? AND chat_id = ?", (task_id, chat_id))
-        if not cursor.fetchone():
-            await update.message.reply_text("❌ Task not found.")
-            cursor.close()
-            db.close()
-            return
-
-        db_time = target_time.replace(tzinfo=None)
-        cursor.execute("UPDATE tasks SET task_name=?, deadline=?, description=? WHERE id=?", (task_name, db_time, description, task_id))
+        cursor.execute("DELETE FROM tasks WHERE id = ? AND chat_id = ?", (task_id, chat_id))
+        deleted_count = cursor.rowcount
         db.commit()
         cursor.close()
         db.close()
 
+        if deleted_count == 0:
+            await update.message.reply_text("❌ Task not found or already deleted.")
+            return
+
         for job in context.job_queue.get_jobs_by_name(f"{chat_id}_{task_id}"):
             job.schedule_removal()
-
-        schedule_reminder_jobs(context.job_queue, chat_id, task_id, task_name, target_time, description)
-        await update.message.reply_text(f"✅ Task <b>ID: {task_id}</b> updated successfully!", parse_mode="HTML")
-
+        await update.message.reply_text(f"🗑️ Task <b>ID: {task_id}</b> has been deleted successfully.", parse_mode="HTML")
     except ValueError:
-        await update.message.reply_text("❌ Format error! Use `YYYY-MM-DD HH:MM` on the first line.")
-
-# --- COMMAND HANDLERS (ROUTINE) ---
-async def load_fixed_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    db = get_db()
-    cursor = db.cursor()
-    
-    cursor.execute("DELETE FROM routines WHERE chat_id = ?", (chat_id,))
-    
-    for day, time_str, room, class_name in FIXED_ROUTINE:
-        cursor.execute(
-            "INSERT INTO routines (chat_id, day_of_week, class_name, start_time, room_no) VALUES (?, ?, ?, ?, ?)",
-            (chat_id, day, class_name, time_str, room)
-        )
-    
-    db.commit()
-    cursor.close()
-    db.close()
-    await update.message.reply_text("✅ আপনার ফিক্সড রুটিন সফলভাবে ডাটাবেসে সেভ হয়েছে! চেক করতে /list_routine দিন।")
-
-async def add_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    parts = context.args
-
-    if len(parts) < 4:
-        await update.message.reply_text(
-            "⚠️ <b>ব্যবহারের নিয়ম:</b>\n/add_routine <code>[Day] [HH:MM] [Room] [Class Name]</code>", parse_mode="HTML"
-        )
-        return
-
-    day = parts[0].capitalize()
-    time_str = parts[1]
-    room = parts[2]
-    class_name = " ".join(parts[3:])
-    valid_days = ["Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
-    
-    if day not in valid_days:
-        await update.message.reply_text("❌ বারের নাম ইংরেজিতে সঠিকভাবে লিখুন (e.g., Sunday)")
-        return
-    try:
-        datetime.strptime(time_str, "%H:%M")
-    except ValueError:
-        await update.message.reply_text("❌ সময়টি ২৪-ঘণ্টার ফরম্যাটে সঠিকভাবে লিখুন (e.g., 08:30 বা 14:15)")
-        return
-
-    db = get_db()
-    cursor = db.cursor()
-    cursor.execute("INSERT INTO routines (chat_id, day_of_week, class_name, start_time, room_no) VALUES (?, ?, ?, ?, ?)",
-                   (chat_id, day, class_name, time_str, room))
-    db.commit()
-    cursor.close()
-    db.close()
-    await update.message.reply_text(f"✅ রুটিনে এক্সট্রা ক্লাস যুক্ত হয়েছে: <b>{class_name}</b>", parse_mode="HTML")
+        await update.message.reply_text("❌ Task ID must be a number.")
 
 async def list_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     db = get_db()
     cursor = db.cursor()
-    
     cursor.execute("SELECT id, day_of_week, class_name, start_time, room_no FROM routines WHERE chat_id = ? ORDER BY day_of_week, start_time", (chat_id,))
     routines = cursor.fetchall()
     cursor.close()
@@ -515,119 +435,112 @@ async def list_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     response = "📚 <b>আপনার সম্পূর্ণ ক্লাস রুটিন:</b>\n\n"
     for r in routines:
         time_12h = datetime.strptime(r['start_time'], "%H:%M").strftime("%I:%M %p")
-        response += f"🔹 <b>ID: {r['id']}</b> | {r['day_of_week']} - {time_12h}\n"
-        response += f"   📘 {r['class_name']} (রুম: {r['room_no']})\n\n"
-
+        response += f"🔹 <b>ID: {r['id']}</b> | {r['day_of_week']} - {time_12h}\n   📘 {r['class_name']} (রুম: {r['room_no']})\n\n"
     await context.bot.send_message(chat_id=chat_id, text=response, parse_mode="HTML")
 
-async def delete_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def load_fixed_routine(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    parts = update.message.text.split()
-
-    if len(parts) != 2:
-        await update.message.reply_text("⚠️ <b>Usage:</b> /delete_routine <code>[Routine_ID]</code>", parse_mode="HTML")
-        return
-    try:
-        routine_id = int(parts[1])
-    except ValueError:
-        await update.message.reply_text("❌ Routine ID must be a number.")
-        return
-
     db = get_db()
     cursor = db.cursor()
-    cursor.execute("DELETE FROM routines WHERE id = ? AND chat_id = ?", (routine_id, chat_id))
-    deleted_count = cursor.rowcount
+    cursor.execute("DELETE FROM routines WHERE chat_id = ?", (chat_id,))
+    for day, time_str, room, class_name in FIXED_ROUTINE:
+        cursor.execute("INSERT INTO routines (chat_id, day_of_week, class_name, start_time, room_no) VALUES (?, ?, ?, ?, ?)", (chat_id, day, class_name, time_str, room))
     db.commit()
     cursor.close()
     db.close()
-
-    if deleted_count == 0:
-        await update.message.reply_text("❌ Class not found or already deleted.")
-    else:
-        await update.message.reply_text(f"🗑️ Routine <b>ID: {routine_id}</b> has been deleted successfully.", parse_mode="HTML")
+    await update.message.reply_text("✅ আপনার ফিক্সড রুটিন সফলভাবে ডাটাবেসে সেভ হয়েছে! চেক করতে /list_routine দিন।")
 
 async def button_tap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
+    
+    if query.data in ['IGNORE', 'SKIP_DESC'] or query.data.startswith('CAL:') or query.data.startswith('NAV:') or query.data.startswith('TIME:'):
+        return # Handled by conversation handler
+
     await query.answer()
 
     if query.data == 'list_tasks':
         await list_tasks(update, context)
     elif query.data == 'list_routine':
         await list_routine(update, context)
+    elif query.data == 'add_task_btn':
+        await schedule_start_conv(update, context)
     elif query.data == 'help_schedule':
         await query.edit_message_text(
-            text="📝 <b>Bot Commands Menu</b>\n"
+            text="📝 <b>Bot Help Menu</b>\n"
                  "━━━━━━━━━━━━━━━━━━\n\n"
-                 "📌 <b>TASKS & ASSIGNMENTS</b>\n\n"
-                 "🔸 <b>নতুন টাস্ক শিডিউল করুন:</b>\n"
-                 "<code>/schedule</code> <i>(লিখে সেন্ড করুন, বট ধাপে ধাপে সব জেনে নেবে!)</i>\n\n"
-                 "🔸 <b>টাস্ক ডিলিট/এডিট:</b>\n"
-                 "<code>/delete [ID]</code> | <code>/modify [ID] [Name] Date Time</code>\n\n"
-                 "━━━━━━━━━━━━━━━━━━\n\n"
-                 "📚 <b>CLASS ROUTINE</b>\n\n"
-                 "🔹 <b>ফিক্সড রুটিন লোড করুন:</b>\n"
-                 "/load_routine <i>(একবার দিলেই সব ক্লাস সেভ হবে)</i>\n\n"
-                 "🔹 <b>পুরো রুটিন দেখুন:</b>\n"
-                 "/list_routine <i>(সব ক্লাস ও ID দেখতে)</i>\n\n"
-                 "🔹 <b>রুটিনে এক্সট্রা ক্লাস যোগ করুন:</b>\n"
-                 "<code>/add_routine [Day] [HH:MM] [Room] [Class]</code>\n"
-                 "💡 <i>উদাহরণ:</i>\n"
-                 "<code>/add_routine Sunday 10:30 402-AB Compiler Design</code>\n\n"
-                 "🔹 <b>রুটিন থেকে ক্লাস ডিলিট করুন:</b>\n"
-                 "<code>/delete_routine [Routine_ID]</code>",
+                 "🔸 <b>নতুন টাস্ক অ্যাড:</b> /start দিয়ে 'Add New Task' বাটনে ক্লিক করুন।\n"
+                 "🔸 <b>টাস্ক ডিলিট:</b> <code>/delete [ID]</code>\n"
+                 "🔸 <b>রুটিন লোড:</b> <code>/load_routine</code>\n"
+                 "🔸 <b>রুটিন থেকে ক্লাস ডিলিট:</b> <code>/delete_routine [ID]</code>",
             parse_mode="HTML"
         )
+
+# --- STARTUP ROUTINE ---
+async def post_init(application: Application) -> None:
+    init_db() 
+    db = get_db()
+    cursor = db.cursor()
+    now_naive = datetime.now(LOCAL_TZ).replace(tzinfo=None)
+    cursor.execute("SELECT id, chat_id, task_name, deadline, description FROM tasks WHERE deadline > ?", (now_naive,))
+    pending_tasks = cursor.fetchall()
+
+    for task in pending_tasks:
+        target_time = LOCAL_TZ.localize(task['deadline'])
+        schedule_reminder_jobs(application.job_queue, task['chat_id'], task['id'], task['task_name'], target_time, task['description'])
+    cursor.close()
+    db.close()
+
+    application.job_queue.run_repeating(check_class_alerts, interval=60, first=10)
+    morning_time = dtime(hour=8, minute=0, tzinfo=LOCAL_TZ)
+    application.job_queue.run_daily(send_morning_summary, time=morning_time)
+    
+    await application.bot.set_my_commands([
+        BotCommand("start", "বটের মেইন মেনু ওপেন করুন"),
+        BotCommand("list", "পেন্ডিং টাস্কগুলো দেখুন"),
+        BotCommand("list_routine", "পুরো সপ্তাহের ক্লাস রুটিন দেখুন"),
+        BotCommand("load_routine", "ফিক্সড রুটিন ডেটাবেসে লোড করুন"),
+    ])
 
 # --- DUMMY SERVER FOR RENDER ---
 def run_dummy_server():
     port = int(os.environ.get("PORT", 8000))
     server = HTTPServer(('0.0.0.0', port), SimpleHTTPRequestHandler)
-    print(f"Dummy web server running on port {port}...")
     server.serve_forever()
 
 def main() -> None:
     TOKEN = "8626960850:AAGhjWkDpS3NbVHSnDJmLulqX-j4vPuYY1E" 
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
 
-    app = (
-        Application.builder()
-        .token(TOKEN) 
-        .post_init(post_init)
-        .build()
-    )
-
-    # Conversational Handler for /schedule
     schedule_conv_handler = ConversationHandler(
-        entry_points=[CommandHandler('schedule', schedule_start)],
+        entry_points=[
+            CommandHandler('schedule', schedule_start_conv),
+            CallbackQueryHandler(schedule_start_conv, pattern='^add_task_btn$')
+        ],
         states={
             TASK_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_name)],
-            TASK_DATETIME: [MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_datetime)],
+            TASK_DATE: [CallbackQueryHandler(schedule_date_picker, pattern='^CAL:|^NAV:|^IGNORE$')],
+            TASK_TIME: [
+                CallbackQueryHandler(schedule_time_input, pattern='^TIME:'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_time_input)
+            ],
             TASK_DESC: [
-                CommandHandler('skip', schedule_desc_or_skip),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_desc_or_skip)
+                CallbackQueryHandler(schedule_desc_input, pattern='^SKIP_DESC$'),
+                CommandHandler('skip', schedule_desc_input),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, schedule_desc_input)
             ]
         },
         fallbacks=[CommandHandler('cancel', schedule_cancel)],
         per_message=False,
     )
 
-    # Added the conversation handler
     app.add_handler(schedule_conv_handler)
-
-    # General Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("list", list_tasks))
     app.add_handler(CommandHandler("delete", delete_task))
-    app.add_handler(CommandHandler("modify", modify_task))
-    
-    # Routine Handlers
     app.add_handler(CommandHandler("load_routine", load_fixed_routine))
     app.add_handler(CommandHandler("list_routine", list_routine))
-    app.add_handler(CommandHandler("add_routine", add_routine))
-    app.add_handler(CommandHandler("delete_routine", delete_routine))
-    
     app.add_handler(CallbackQueryHandler(button_tap))
 
-    print("Bot is running with Conversational Schedule & Morning Summary...")
     Thread(target=run_dummy_server, daemon=True).start()
     app.run_polling()
 
