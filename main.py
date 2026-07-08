@@ -592,7 +592,7 @@ def run_dummy_server():
     server.serve_forever()
 
 def main() -> None:
-    TOKEN = "8626960850:AAGhjWkDpS3NbVHSnDJmLulqX-j4vPuYY1E" 
+    TOKEN = os.getenv("BOT_TOKEN") 
     app = Application.builder().token(TOKEN).post_init(post_init).build()
 
     schedule_conv_handler = ConversationHandler(
